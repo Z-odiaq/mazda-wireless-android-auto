@@ -1,0 +1,7 @@
+# Optional: the name of your phone's Wi-Fi hotspot, exactly as the phone shows it.
+# With a name, the car prefers this hotspot over other saved networks after it starts.
+# Without a name, the car joins any network that it has saved.
+HOTSPOT_NAME=""
+
+# yes = if the AIO Speedometer app is installed, it reads data only while it is open.
+SPEEDOMETER_ON_DEMAND=yes

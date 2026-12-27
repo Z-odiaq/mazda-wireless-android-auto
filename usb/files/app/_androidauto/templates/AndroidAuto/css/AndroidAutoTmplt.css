@@ -1,0 +1,13 @@
+.AndroidAutoTmplt {
+  font-family: "Tipperary", "Arial", "Helvetica", sans-serif;
+  color: #fff;
+}
+.AndroidAutoTmplt .aaPanel { position: absolute; top: 6px; left: 20px; width: 680px; text-align: left; }
+.AndroidAutoTmplt .aaHead { font-size: 32px; line-height: 40px; }
+.AndroidAutoTmplt .aaHint { font-size: 20px; line-height: 26px; height: 56px; color: #c8c8c8; }
+.AndroidAutoTmplt .aaRow { font-size: 22px; line-height: 40px; height: 40px; border-top: 1px solid #444; overflow: hidden; white-space: nowrap; }
+.AndroidAutoTmplt .aaRow span { display: inline-block; width: 210px; color: #a8a8a8; }
+.AndroidAutoTmplt .aaRow b { font-weight: normal; }
+.AndroidAutoTmplt .aaBtn { float: left; width: 200px; height: 60px; line-height: 60px; margin: 14px 20px 0 0; text-align: center; font-size: 26px; border: 2px solid #777; background: #222; cursor: pointer; }
+.AndroidAutoTmplt .aaBtnMain { width: 300px; }
+.AndroidAutoTmplt .aaFocus { border-color: #e03030; background: #501010; }

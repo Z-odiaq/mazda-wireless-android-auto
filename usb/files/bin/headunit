@@ -1,0 +1,24 @@
+#!/bin/sh
+# Starts Android Auto with the music buffer and connection fixes (aa/aabuf.so).
+D=/tmp/mnt/data_persist/dev/bin/aa
+# A force-closed run leaves its video lock and surface behind. If no program uses them,
+# remove them; the video library makes new ones, as it does after a car restart.
+if ! grep -q "vss_lock\|vss_shmem" /proc/[0-9]*/maps 2>/dev/null; then
+  rm -f /dev/shm/sem.vss_lock /dev/shm/vss_shmem
+fi
+# It also leaves its two sound sessions open (music and short sounds). The app then finds them
+# in reverse order and asks for the wrong one, so music never starts. Close them; the app
+# opens new ones in the right order.
+am() {
+  dbus-send --print-reply --reply-timeout=3000 --address=unix:path=/tmp/dbus_service_socket \
+    --type=method_call --dest=com.xsembedded.service.AudioManagement \
+    /com/xse/service/AudioManagement/AudioApplication com.xsembedded.ServiceProvider.Request \
+    "string:$1" "string:$2" 2>&1
+}
+if ! ls -l /proc/[0-9]*/exe 2>/dev/null | grep -q "/headunit$"; then
+  for s in $(am dumpState '{"pretty":false,"svc":"SRCS"}' | tr '",' '\n\n' | sed -n 's/^\([0-9]*\)\.[A-Za-z]*\.MLENT\..*/\1/p'); do
+    echo "Closing old sound session $s: $(am closeSession "{\"sessionId\":$s}" | sed -n 's/^ *//;$p')"
+  done
+fi
+[ -f $D/aabuf.so ] && export LD_PRELOAD=$D/aabuf.so
+exec $D/headunit "$@"

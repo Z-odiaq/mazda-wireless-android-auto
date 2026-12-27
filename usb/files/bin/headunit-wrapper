@@ -1,0 +1,238 @@
+#!/bin/sh
+
+DEBUG=1
+SCRIPT=$(readlink -f "$0")
+SCRIPTPATH=$(dirname "$SCRIPT")
+LOGPATH=/dev/null
+SCRIPT_ARGS=$@
+
+export LD_LIBRARY_PATH="/data_persist/dev/lib:${SCRIPTPATH}/headunit_libs:/jci/lib:/jci/opera/3rdpartylibs/freetype:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/video-codec:/usr/lib/imx-mm/parser:"
+# override some GST plugins with these
+export GST_PLUGIN_PATH="${SCRIPTPATH}/headunit_libs:/usr/lib/gstreamer-0.10:"
+
+if [ $DEBUG -ne 0 ]; then
+  # Write to tmpfs (RAM) instead of NAND flash (/data) to eliminate flash I/O blocking and audio stutter
+  LOGPATH=/tmp/headunit.log
+  if [ -e $LOGPATH ]; then
+    LOGSIZE=$(stat -c%s "$LOGPATH" 2>/dev/null || echo 0)
+    if [ $LOGSIZE -gt 5000000 ]; then
+      rm -f $LOGPATH
+    fi
+  fi
+fi
+
+sleep 3
+echo "****************************" >> ${LOGPATH}
+hwclock --hctosys 2>/dev/null
+echo "START HEADUNIT LOG - $(date +'%D %T')" >> ${LOGPATH}
+
+mkdir -p /tmp/root
+
+if ! [ -e /tmp/root/headunit.json ]; then
+  if [ -e "${SCRIPTPATH}/headunit.json" ]; then
+    cp "${SCRIPTPATH}/headunit.json" /tmp/root/
+  elif [ -e /data_persist/dev/bin/headunit.json ]; then
+    cp /data_persist/dev/bin/headunit.json /tmp/root/
+  else
+    echo '{"launchOnDevice":true,"carGPS":false,"wifiTransport":false,"phoneIpAddress":"192.168.43.1","reverseGPS":false}' > /tmp/root/headunit.json
+  fi
+fi
+
+# Performance & Latency optimizations for Wireless Android Auto:
+optimize_network()
+{
+  # 1. Disable Wi-Fi power save via all supported CMU tools (iwconfig, iw, Broadcom wl)
+  iwconfig wlan0 power off 2>/dev/null || iw dev wlan0 set power_save off 2>/dev/null
+  /usr/sbin/wl pm 0 2>/dev/null || /usr/bin/wl pm 0 2>/dev/null || wl pm 0 2>/dev/null
+  ifconfig wlan0 txqueuelen 2000 2>/dev/null
+
+  # 2. Increase TCP & socket buffers for smooth concurrent audio & video streaming
+  sysctl -w net.core.rmem_max=1048576 2>/dev/null
+  sysctl -w net.core.wmem_max=1048576 2>/dev/null
+  sysctl -w net.core.rmem_default=262144 2>/dev/null
+  sysctl -w net.core.wmem_default=262144 2>/dev/null
+  sysctl -w net.ipv4.tcp_rmem="4096 87380 1048576" 2>/dev/null
+  sysctl -w net.ipv4.tcp_wmem="4096 65536 1048576" 2>/dev/null
+  sysctl -w net.core.netdev_max_backlog=2000 2>/dev/null
+}
+
+launch_headunit()
+{
+  if command -v taskset >/dev/null 2>&1 && command -v ionice >/dev/null 2>&1; then
+    taskset 0xFFFFFFFF ionice -c 1 -n 0 nice -n -20 "${SCRIPTPATH}/headunit" >> ${LOGPATH} 2>&1 &
+  elif command -v nice >/dev/null 2>&1; then
+    nice -n -20 "${SCRIPTPATH}/headunit" >> ${LOGPATH} 2>&1 &
+  else
+    "${SCRIPTPATH}/headunit" >> ${LOGPATH} 2>&1 &
+  fi
+}
+
+# Robust phone IP auto-detection
+get_phone_ip()
+{
+  _PHONE_IP=""
+
+  # 1. Check default gateway from route -n (standard on busybox)
+  _PHONE_IP=$(route -n 2>/dev/null | awk '$1=="0.0.0.0" && ($8=="wlan0" || $NF=="wlan0") && $2!="0.0.0.0" && $2!="*" {print $2}' | head -n 1)
+
+  # 2. Check default gateway from netstat -rn
+  if [ -z "$_PHONE_IP" ] || [ "$_PHONE_IP" = "0.0.0.0" ] || [ "$_PHONE_IP" = "*" ]; then
+    _PHONE_IP=$(netstat -rn 2>/dev/null | awk '$1=="0.0.0.0" && ($8=="wlan0" || $NF=="wlan0") && $2!="0.0.0.0" && $2!="*" {print $2}' | head -n 1)
+  fi
+
+  # 3. Check any default gateway with valid IP from route -n or netstat -rn
+  if [ -z "$_PHONE_IP" ] || [ "$_PHONE_IP" = "0.0.0.0" ] || [ "$_PHONE_IP" = "*" ]; then
+    _PHONE_IP=$(route -n 2>/dev/null | awk '$1=="0.0.0.0" && $2!="0.0.0.0" && $2!="*" {print $2}' | head -n 1)
+  fi
+  if [ -z "$_PHONE_IP" ] || [ "$_PHONE_IP" = "0.0.0.0" ] || [ "$_PHONE_IP" = "*" ]; then
+    _PHONE_IP=$(netstat -rn 2>/dev/null | awk '$1=="0.0.0.0" && $2!="0.0.0.0" && $2!="*" {print $2}' | head -n 1)
+  fi
+
+  # 4. Check ip route if available
+  if [ -z "$_PHONE_IP" ] || [ "$_PHONE_IP" = "0.0.0.0" ] || [ "$_PHONE_IP" = "*" ]; then
+    _PHONE_IP=$(ip route 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' | head -n 1)
+  fi
+
+  # 5. Check ARP table for wlan0 peer (/proc/net/arp)
+  if [ -z "$_PHONE_IP" ] || [ "$_PHONE_IP" = "0.0.0.0" ] || [ "$_PHONE_IP" = "*" ]; then
+    _PHONE_IP=$(awk '$6=="wlan0" && $1!="0.0.0.0" && $1~/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ {print $1}' /proc/net/arp 2>/dev/null | head -n 1)
+  fi
+
+  # 6. Check wlan0's own IP address and derive .1 gateway (standard for phone hotspots)
+  if [ -z "$_PHONE_IP" ] || [ "$_PHONE_IP" = "0.0.0.0" ] || [ "$_PHONE_IP" = "*" ]; then
+    _WLAN_IP=$(ifconfig wlan0 2>/dev/null | grep 'inet ' | sed -e 's/.*inet addr://' -e 's/.*inet //' | awk '{print $1}' | head -n 1)
+    [ -z "$_WLAN_IP" ] && _WLAN_IP=$(ip -4 addr show dev wlan0 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -n 1)
+    if [ -n "$_WLAN_IP" ] && [ "$_WLAN_IP" != "0.0.0.0" ]; then
+      _PHONE_IP=$(echo "$_WLAN_IP" | sed 's/\.[0-9]*$/.1/')
+      ping -c 1 -w 1 "$_PHONE_IP" >/dev/null 2>&1 &
+    fi
+  fi
+
+  # Validate IP format: must match X.X.X.X
+  case "$_PHONE_IP" in
+    [0-9]*.[0-9]*.[0-9]*.[0-9]*)
+      if [ "$_PHONE_IP" != "0.0.0.0" ]; then
+        echo "$_PHONE_IP"
+        return 0
+      fi
+      ;;
+  esac
+
+  echo ""
+  return 1
+}
+
+start_headunit()
+{
+  rm -f /tmp/root/headunit-wireless.status
+  sed -i 's/"wifiTransport"[[:space:]]*:[[:space:]]*[a-zA-Z]*/"wifiTransport": false/g' /tmp/root/headunit.json
+  killall -q -9 headunit
+  sync
+  launch_headunit
+  sleep 1
+  touch /tmp/root/headunit.status
+  echo "=== headunit-usb ===" >> ${LOGPATH}
+  cat /tmp/root/headunit.json >> ${LOGPATH}
+  echo "====================" >> ${LOGPATH}
+}
+
+start_AAwireless()
+{
+  rm -f /tmp/root/headunit.status
+  TARGET_IP=$1
+  sed -i 's/"wifiTransport"[[:space:]]*:[[:space:]]*[a-zA-Z]*/"wifiTransport": true/g' /tmp/root/headunit.json
+  if [ -n "$TARGET_IP" ]; then
+    sed -i "s/\"phoneIpAddress\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"phoneIpAddress\": \"${TARGET_IP}\"/g" /tmp/root/headunit.json    
+  fi
+  echo "Phone IP: $TARGET_IP" >> ${LOGPATH}
+  optimize_network
+  killall -q -9 headunit
+  sync
+  launch_headunit
+  sleep 1
+  touch /tmp/root/headunit-wireless.status
+  echo "=== headunit-wifi ===" >> ${LOGPATH}
+  cat /tmp/root/headunit.json >> ${LOGPATH}
+  echo "====================" >> ${LOGPATH}
+}
+
+rm -f /tmp/root/headunit.status /tmp/root/headunit-wireless.status
+
+# prevent conflict by Official AA
+killall -q -9 aap_service carplayd L_jciCARPLAY L_jciAAPA
+
+LAST_PHONE_IP=""
+
+# Initial boot: check if wireless is already available
+optimize_network
+INITIAL_IP=$(get_phone_ip)
+if [ -n "$INITIAL_IP" ] && ! [ -e /tmp/root/usb_connect ]; then
+  echo "Initial Start: Wireless Mode ($INITIAL_IP)" >> ${LOGPATH}
+  start_AAwireless "$INITIAL_IP"
+  LAST_PHONE_IP="$INITIAL_IP"
+else
+  echo "Initial Start: USB Mode" >> ${LOGPATH}
+  start_headunit
+fi
+
+# Main loop: monitor connection state with minimal CPU overhead
+while true
+do
+  # Lightweight check if headunit process is currently running
+  if killall -0 headunit 2>/dev/null; then
+    hu_running=1
+  else
+    hu_running=0
+  fi
+
+  # Check for USB connection
+  if [ -e /tmp/root/usb_connect ]; then
+    USBCHECK=1
+  else
+    USBCHECK=0
+  fi
+
+  # State management:
+  # 1. If headunit process died or crashed, restart it in appropriate mode
+  if [ "$hu_running" -eq 0 ]; then
+    rm -f /tmp/root/headunit.status /tmp/root/headunit-wireless.status
+    if [ "$USBCHECK" -eq 1 ]; then
+      echo "Restarting Headunit (USB Mode)" >> ${LOGPATH}
+      start_headunit
+    else
+      DETECTED_IP=$(get_phone_ip)
+      if [ -n "$DETECTED_IP" ]; then
+        echo "Restarting Headunit (WiFi Mode): $DETECTED_IP" >> ${LOGPATH}
+        start_AAwireless "$DETECTED_IP"
+        LAST_PHONE_IP="$DETECTED_IP"
+      else
+        echo "Restarting Headunit (USB Mode fallback)" >> ${LOGPATH}
+        start_headunit
+      fi
+    fi
+
+  # 2. If headunit is running in Wireless Mode
+  elif [ -e /tmp/root/headunit-wireless.status ]; then
+    if [ "$USBCHECK" -eq 1 ]; then
+      # Explicit USB connection detected: switch from WiFi to USB
+      echo "USB connected: switching from Wireless to USB Mode" >> ${LOGPATH}
+      start_headunit
+    fi
+    # If USBCHECK is 0, DO NOT KILL OR RESTART HEADUNIT!
+    # The active wireless session is healthy. Never disconnect on transient ARP/IP check failures.
+
+  # 3. If headunit is running in USB Mode
+  else
+    if [ "$USBCHECK" -eq 0 ]; then
+      # USB is not plugged in: check if WiFi phone has appeared
+      DETECTED_IP=$(get_phone_ip)
+      if [ -n "$DETECTED_IP" ]; then
+        echo "WiFi detected: switching from USB to Wireless Mode ($DETECTED_IP)" >> ${LOGPATH}
+        start_AAwireless "$DETECTED_IP"
+        LAST_PHONE_IP="$DETECTED_IP"
+      fi
+    fi
+  fi
+
+  sleep 5
+done
